@@ -208,6 +208,8 @@ class MainActivity : ComponentActivity() {
 
     private fun requestWifiPermissions() {
         val wanted = buildList {
+            // Android 12+ ignores a FINE-only request; ask for both (SSID reads need FINE).
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
             add(Manifest.permission.ACCESS_FINE_LOCATION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.NEARBY_WIFI_DEVICES)
         }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
