@@ -133,6 +133,7 @@ class SdlService : Service() {
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val mp = mpm.getMediaProjection(ProjectionHolder.resultCode, data)
+                ?: error("getMediaProjection returned null (grant expired or already used)")
             // Android 14+ requires a registered callback before createVirtualDisplay.
             mp.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() = handleProjectionStopped()

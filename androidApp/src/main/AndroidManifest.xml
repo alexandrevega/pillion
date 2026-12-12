@@ -17,11 +17,6 @@
          Special access, granted by the user in Settings → Usage access. -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
-    <!-- Dash mode: resolve the foreground app's launcher activity to promote it. Without this,
-         Android 11+ package visibility hides other apps and getLaunchIntentForPackage() returns
-         null even for an app UsageStats just reported (e.g. Maps), so nothing gets promoted. -->
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
-        tools:ignore="QueryAllPackagesPermission" />
 
     <!-- Bluetooth: connect to the already-bonded dash (no scanning needed).
          NOTE: BLUETOOTH has NO maxSdkVersion — SDL's IntegrationValidator requires it unconditionally
@@ -38,6 +33,13 @@
         <intent>
             <action android:name="com.smartdevicelink.router.service" />
         </intent>
+        <!-- Dash mode: see launcher apps so getLaunchIntentForPackage() resolves the foreground app
+             (e.g. Maps) and the dash-app picker can list them. Replaces QUERY_ALL_PACKAGES, which
+             Play restricts. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <!-- Foreground service hosting MediaProjection screen capture -->
@@ -47,6 +49,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- libadb's manifest has no targetSdk, so the merger implies these legacy permissions.
+         Nothing here uses them, and READ_PHONE_STATE would need a Play data-safety declaration. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove" />
 
     <application
         android:name="app.pillion.android.PillionApp"

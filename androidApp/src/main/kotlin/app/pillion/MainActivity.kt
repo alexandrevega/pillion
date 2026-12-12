@@ -89,7 +89,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         registerBuiltInHeadUnits()
-        val updateChecker = GitHubUpdateChecker(AppInfo.REPO)
+        // Play forbids self-updating outside Play; Play installs get their updates from the store.
+        val updateChecker = if (installedFromPlay()) null else GitHubUpdateChecker(AppInfo.REPO)
         val dashSetup = AndroidDashSetup(
             context = applicationContext,
             requestNotificationPermission = ::requestNotificationPermission,
@@ -106,6 +107,16 @@ class MainActivity : ComponentActivity() {
             )
         }
     }
+
+    @Suppress("DEPRECATION")
+    private fun installedFromPlay(): Boolean = runCatching {
+        val installer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            packageManager.getInstallSourceInfo(packageName).installingPackageName
+        } else {
+            packageManager.getInstallerPackageName(packageName)
+        }
+        installer == "com.android.vending"
+    }.getOrDefault(false)
 
     /** Resolve the [MirrorController] for the selected head unit (DIP — the UI doesn't know which). */
     private fun controllerFor(profile: HeadUnitProfile): MirrorController =

@@ -38,7 +38,7 @@ jobs:
         with:
           # v3 defaults to the obsolete 'tools' package (removed from the SDK repo) → sdkmanager fails.
           # Install exactly what the build needs instead.
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -131,7 +131,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
       - name: Decode signing keystore
@@ -150,8 +150,15 @@ jobs:
             echo "storePassword=$STORE_PW"
             echo "keyAlias=$KEY_ALIAS"
             echo "keyPassword=$KEY_PW"; } > keystore.properties
-      - name: Build signed release APK
-        run: ./gradlew :androidApp:assembleRelease --stacktrace --no-daemon
+      - name: Build signed release APK + Play bundle
+        run: ./gradlew :androidApp:assembleRelease :androidApp:bundleRelease --stacktrace --no-daemon
+      # ponytail: AAB is a workflow artifact for a manual Play Console upload; add an upload-to-Play
+      # step (service-account JSON secret) once the first release is through review.
+      - name: Keep the Play bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: pillion-play-aab
+          path: androidApp/build/outputs/bundle/release/*.aab
       - name: Verify the APK is signed with the release cert
         run: |
           APK=$(find androidApp/build/outputs/apk/release -name '*.apk' | head -1)
