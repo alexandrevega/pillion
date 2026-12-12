@@ -9,12 +9,17 @@ import android.content.ContextWrapper
 import android.graphics.Canvas
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
 import android.media.ImageReader
+import android.os.Binder
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.view.Display
 import app.pillion.core.DashMargins
 import app.pillion.core.DashMarginColor
 import app.pillion.core.DashDpi
@@ -80,8 +85,9 @@ object DashServer {
     private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
     private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
     private const val FLAG_OWN_FOCUS = 1 shl 14
-    // The key flag (Android 14+): puts the display in a power group that survives the phone screen
-    // turning off — without it the virtual display lands in display group 0 and dies with the panel.
+    // Only honoured for displays owned by a VirtualDevice; Android 14 logs and ignores it otherwise.
+    // OWN_DISPLAY_GROUP is what gives the dash its own power group (and is required for
+    // ALWAYS_UNLOCKED), but on 14 that group can fall asleep and never wake — see [ensureDashDisplayOn].
     private const val FLAG_DEVICE_DISPLAY_GROUP = 1 shl 15
 
     private const val FLAGS = FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or
@@ -124,8 +130,26 @@ object DashServer {
     @Volatile private var keepAlive: Thread? = null
     @Volatile private var panelOffRetry: Thread? = null
 
+    private var displayManager: DisplayManager? = null
+    // Guards display/displayId/captureReader swaps (recreate, resize) across threads.
+    private val displayLock = Any()
+    @Volatile private var dashWakeLock: IBinder? = null
+    // DisplayPowerController's view of the dash display. On Android 14 a virtual display's
+    // DisplayInfo.state only says whether a surface is attached; power OFF arrives as onPaused().
+    @Volatile private var displayCallback: DashDisplayCallback? = null
+    private var powerHandler: Handler? = null
+    private val recoveryPending = AtomicBoolean(false)
+
     private const val KEEP_ALIVE_MS = 3000L // poke the dash display group well under its ~10s idle timeout
     private val PANEL_OFF_RETRY_DELAYS_MS = longArrayOf(700L, 1500L)
+    private const val DISPLAY_ON_WAIT_MS = 800L
+
+    // A screen wake lock bound to the dash display keeps only the dash's power group awake. Android 14
+    // has no wakeUpWithDisplayId, so ACQUIRE_CAUSES_WAKEUP is the only per-group wake — and shell
+    // lacks TURN_SCREEN_ON there, so it may be refused; [recreateDisplay] covers that case.
+    @Suppress("DEPRECATION")
+    private const val DASH_WAKE_LOCK_FLAGS =
+        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -170,6 +194,9 @@ object DashServer {
                 "trusted display created id=$displayId virtual=${virtualWidth}x$virtualHeight " +
                     "output=${outputWidth}x$outputHeight dpi=$dpi",
             )
+            powerHandler = Handler(HandlerThread("pillion-power").apply { start() }.looper)
+            displayManager?.registerDisplayListener(dashDisplayListener, Handler(Looper.getMainLooper()))
+            sleepDashGroup("idle at start")
 
             // The display starts empty (idle, no encoding). The app sends PROMOTE on screen-off and
             // DEMOTE on unlock over the socket. An optional arg promotes immediately (dev/testing).
@@ -347,7 +374,7 @@ object DashServer {
         val completion = CountDownLatch(1)
         var successful = false
         val posted = handler.post {
-            try {
+            synchronized(displayLock) { try {
                 // An app-side TCP reconnect does not imply a restarted helper/VD.
                 // Keep its last valid JPEG if every rendering parameter still matches.
                 val reuse = sizeConfigured && display != null && captureReader != null &&
@@ -397,7 +424,7 @@ object DashServer {
                 Log.e(TAG, "VD resize failed; frame output held", t)
             } finally {
                 completion.countDown()
-            }
+            } }
         }
         if (!posted || !completion.await(5, TimeUnit.SECONDS) || !successful) return null
         return SizeReady(revision, w, h)
@@ -408,6 +435,7 @@ object DashServer {
     /** Move the foreground app onto the dash display and start encoding (phone just locked). */
     private fun promoteApp(component: String) {
         if (displayId < 0 || component.isEmpty()) return
+        ensureDashDisplayOn("promote") // may replace the display, so relocate after it
         relocateApp(component, displayId)
         lastComponent = component
         capturing = true
@@ -477,12 +505,13 @@ object DashServer {
             Log.w(TAG, "keep-alive: userActivity unavailable — dash will black out ~10s after lock")
             return
         }
-        wakeDisplay(displayId) // power-press may have dozed this display group; wake it so it can render
         keepAlive = Thread {
             Log.i(TAG, "keep-alive: started for display $displayId")
             while (capturing && displayId >= 0) {
                 runCatching { m.invoke(pm, displayId, android.os.SystemClock.uptimeMillis(), 0, 0) }
                     .onFailure { Log.w(TAG, "keep-alive: userActivity failed: ${it.message}") }
+                // Backstop for a missed DisplayListener callback.
+                if (!isDisplayOn()) requestRecovery("keep-alive")
                 try { Thread.sleep(KEEP_ALIVE_MS) } catch (_: InterruptedException) { break }
             }
             Log.i(TAG, "keep-alive: stopped")
@@ -492,6 +521,213 @@ object DashServer {
     private fun stopHeartbeat() {
         keepAlive?.interrupt()
         keepAlive = null
+    }
+
+    private fun isPoweredOff(state: Int) =
+        state == Display.STATE_OFF || state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND
+
+    private fun isDisplayOn(): Boolean {
+        if (displayCallback?.paused == true) return false
+        val state = runCatching { display?.display?.state }.getOrNull() ?: return false
+        return !isPoweredOff(state)
+    }
+
+    /** One per VirtualDisplay, so late callbacks from a replaced display can't touch the current one. */
+    private class DashDisplayCallback : VirtualDisplay.Callback() {
+        @Volatile var paused = false
+
+        override fun onPaused() {
+            paused = true
+            if (this !== displayCallback) return
+            Log.w(TAG, "power: display $displayId paused (powered OFF)")
+            if (capturing) requestRecovery("display paused")
+        }
+
+        override fun onResumed() {
+            paused = false
+            if (this === displayCallback) Log.i(TAG, "power: display $displayId resumed")
+        }
+    }
+
+    private fun awaitDisplayOn(timeoutMs: Long): Boolean {
+        val deadline = android.os.SystemClock.uptimeMillis() + timeoutMs
+        while (android.os.SystemClock.uptimeMillis() < deadline) {
+            if (isDisplayOn()) return true
+            Thread.sleep(50)
+        }
+        return isDisplayOn()
+    }
+
+    private val dashDisplayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayChanged(id: Int) {
+            if (id != displayId || !capturing) return
+            val state = runCatching { display?.display?.state }.getOrNull() ?: return
+            if (isPoweredOff(state)) {
+                Log.w(TAG, "power: display $id went to state $state while promoted")
+                requestRecovery("display listener")
+            }
+        }
+    }
+
+    /** Run [ensureDashDisplayOn] off the main looper (it blocks and execs `am`), coalescing requests. */
+    private fun requestRecovery(reason: String) {
+        val handler = powerHandler ?: return
+        if (!recoveryPending.compareAndSet(false, true)) return
+        handler.post {
+            try {
+                if (capturing) ensureDashDisplayOn(reason)
+            } finally {
+                recoveryPending.set(false)
+            }
+        }
+    }
+
+    /**
+     * Make sure the dash display is powered ON and pinned awake. Android 14 gives the
+     * OWN_DISPLAY_GROUP display its own power group: once that group's idle timeout passes (the phone
+     * was in use unlocked, so nothing poked it) it dozes, `DisplayPowerController` turns the display
+     * OFF, and nothing on 14 can wake it again — `wakeUp()` only wakes the default group and
+     * `userActivity()` is ignored for a sleeping group. A newly created display group always starts
+     * awake, so when waking fails we replace the display.
+     */
+    private fun ensureDashDisplayOn(reason: String): Boolean = synchronized(displayLock) {
+        if (displayId < 0) return false
+        if (isDisplayOn()) {
+            holdDashAwake()
+            return true
+        }
+        holdDashAwake(rearm = true) // ACQUIRE_CAUSES_WAKEUP only fires on acquire
+        wakeDisplay(displayId)
+        if (awaitDisplayOn(DISPLAY_ON_WAIT_MS)) {
+            Log.i(TAG, "power: display $displayId woke ($reason)")
+            return true
+        }
+        val state = runCatching { display?.display?.state }.getOrNull()
+        Log.w(TAG, "power: display $displayId stuck in state $state ($reason); recreating")
+        recreateDisplay()
+    }
+
+    /**
+     * Swap in a fresh trusted display on the same ImageReader (same size/dpi), so the encoder and the
+     * app's frame stream continue untouched. The promoted task is moved before the old display is
+     * released — releasing first would bounce it onto the phone screen.
+     */
+    private fun recreateDisplay(): Boolean {
+        val dm = displayManager ?: return false
+        val old = display ?: return false
+        val reader = captureReader ?: return false
+        releaseDashWakeLock()
+        runCatching { old.surface = null } // a Surface can feed only one VirtualDisplay
+        val fresh = runCatching {
+            createDashDisplay(dm, "pillion-dash", virtualWidth, virtualHeight, virtualDpi, reader.surface)
+        }.getOrElse {
+            Log.e(TAG, "power: recreate failed; keeping display $displayId", it)
+            runCatching { old.surface = reader.surface }
+            return false
+        }
+        val oldId = displayId
+        display = fresh
+        displayId = fresh.display.displayId
+        holdDashAwake()
+        val component = lastComponent
+        if (capturing && component != null) relocateApp(component, displayId)
+        runCatching { old.release() }
+        val on = awaitDisplayOn(DISPLAY_ON_WAIT_MS)
+        Log.i(TAG, "power: display $oldId replaced by $displayId (on=$on)")
+        return on
+    }
+
+    /**
+     * Hold a screen wake lock bound to the dash display. It keeps the dash's power group from idling
+     * out while promoted without touching the phone's own group, and with [rearm] re-acquires it so
+     * ACQUIRE_CAUSES_WAKEUP gets another chance to wake a dozing group.
+     */
+    private fun holdDashAwake(rearm: Boolean = false) {
+        if (dashWakeLock != null && !rearm) return
+        releaseDashWakeLock()
+        val pm = powerService ?: return
+        val acquire = acquireWakeLock ?: run {
+            Log.w(TAG, "power: no display-bound acquireWakeLock")
+            return
+        }
+        val token = Binder()
+        val id = displayId
+        val args = Array<Any?>(acquire.parameterTypes.size) { i ->
+            when (i) {
+                0 -> token
+                1 -> DASH_WAKE_LOCK_FLAGS
+                2 -> "pillion:dash"
+                3 -> SHELL_PACKAGE
+                6 -> id
+                else -> null
+            }
+        }
+        runCatching { acquire.invoke(pm, *args) }
+            .onSuccess {
+                dashWakeLock = token
+                Log.i(TAG, "power: screen wake lock held on display $id")
+            }
+            .onFailure { Log.w(TAG, "power: acquireWakeLock failed: ${reason(it)}") }
+    }
+
+    /**
+     * Put the dash's power group to sleep while it is idle. A new group starts awake and the
+     * keep-alive leaves it awake after DEMOTE; if the phone is locked meanwhile, only the phone's
+     * group dozes, and when the dash group later times out Android 14 never finishes the
+     * Awake→Dozing transition (it waits for a doze wake lock that never comes), so SCREEN_OFF
+     * — and with it PROMOTE — is held back until the next wake-up.
+     */
+    private fun sleepDashGroup(reason: String) {
+        val pm = powerService ?: return
+        val m = goToSleepWithDisplayId ?: return
+        val id = displayId
+        if (id < 0) return
+        runCatching { m.invoke(pm, id, android.os.SystemClock.uptimeMillis(), GO_TO_SLEEP_REASON_APPLICATION, GO_TO_SLEEP_FLAG_NO_DOZE) }
+            .onSuccess { Log.i(TAG, "power: display $id group put to sleep ($reason)") }
+            .onFailure { Log.w(TAG, "power: goToSleepWithDisplayId failed: ${reason(it)}") }
+    }
+
+    private fun awaitMainDisplayOn(timeoutMs: Long): Boolean {
+        val deadline = android.os.SystemClock.uptimeMillis() + timeoutMs
+        while (true) {
+            val state = runCatching { displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.state }.getOrNull()
+            if (state == Display.STATE_ON) return true
+            if (android.os.SystemClock.uptimeMillis() >= deadline) return false
+            Thread.sleep(50)
+        }
+    }
+
+    private val goToSleepWithDisplayId: java.lang.reflect.Method? by lazy {
+        powerService?.javaClass?.methods?.firstOrNull {
+            it.name == "goToSleepWithDisplayId" && it.parameterTypes.size == 4
+        }
+    }
+
+    private fun releaseDashWakeLock() {
+        val token = dashWakeLock ?: return
+        dashWakeLock = null
+        val pm = powerService ?: return
+        runCatching { releaseWakeLock?.invoke(pm, token, 0) }
+            .onFailure { Log.w(TAG, "power: releaseWakeLock failed: ${reason(it)}") }
+    }
+
+    /** acquireWakeLock(IBinder, int flags, String tag, String pkg, WorkSource, String historyTag,
+     *  int displayId[, IWakeLockCallback]) — API 31+; older shapes have no displayId. */
+    private val acquireWakeLock: java.lang.reflect.Method? by lazy {
+        powerService?.javaClass?.methods?.firstOrNull {
+            it.name == "acquireWakeLock" && it.parameterTypes.size >= 7 &&
+                it.parameterTypes[0] == IBinder::class.java &&
+                it.parameterTypes[6] == Int::class.javaPrimitiveType
+        }
+    }
+
+    private val releaseWakeLock: java.lang.reflect.Method? by lazy {
+        powerService?.javaClass?.methods?.firstOrNull {
+            it.name == "releaseWakeLock" && it.parameterTypes.size == 2 &&
+                it.parameterTypes[0] == IBinder::class.java
+        }
     }
 
     /**
@@ -530,9 +766,12 @@ object DashServer {
      *  cannot wake a sleeping group, so Android 14+ needs wakeUpWithDisplayId() here. */
     private fun wakeDisplay(displayId: Int) {
         val pm = powerService ?: return
-        val m = pm.javaClass.methods.firstOrNull {
+        val perDisplay = pm.javaClass.methods.firstOrNull {
             it.name == "wakeUpWithDisplayId" && it.parameterTypes.any { t -> t == Int::class.javaPrimitiveType }
-        } ?: pm.javaClass.methods.firstOrNull { it.name == "wakeUp" } ?: run {
+        }
+        // Plain wakeUp() only wakes the phone's own group (lighting its panel), never the dash's.
+        if (perDisplay == null && displayId != 0) return
+        val m = perDisplay ?: pm.javaClass.methods.firstOrNull { it.name == "wakeUp" } ?: run {
             Log.w(TAG, "wake: no wakeUp method"); return
         }
         runCatching {
@@ -573,6 +812,9 @@ object DashServer {
                 it.parameterTypes[1] == Long::class.javaPrimitiveType
         }
     }
+
+    private const val GO_TO_SLEEP_REASON_APPLICATION = 0
+    private const val GO_TO_SLEEP_FLAG_NO_DOZE = 1 shl 0
 
     private const val POWER_MODE_OFF = 0
     private const val POWER_MODE_NORMAL = 2
@@ -761,6 +1003,12 @@ object DashServer {
         wakePhoneViaKeyEvent()
         // Trial: restore the physical panel after waking Android to avoid black-but-interactive state.
         setMainDisplayPower(true)
+        // Only after the phone's own group is awake: dropping it first can flip the device
+        // non-interactive, and the app would read that SCREEN_OFF as a fresh lock and re-promote.
+        releaseDashWakeLock()
+        // Same ordering constraint: only once the phone's own panel is on.
+        if (awaitMainDisplayOn(2_000)) sleepDashGroup("demoted")
+        else Log.w(TAG, "power: main display not ON after demote; leaving dash group awake")
         Log.i(TAG, "demoted to phone; requested system wake and panel ON")
     }
 
@@ -858,7 +1106,23 @@ object DashServer {
         val dmClass = android.hardware.display.DisplayManager::class.java
         val ctor = dmClass.getDeclaredConstructor(Context::class.java).apply { isAccessible = true }
         val dm = ctor.newInstance(context)
-        return dm.createVirtualDisplay(name, width, height, dpi, surface, FLAGS)
+        displayManager = dm
+        return createDashDisplay(dm, name, width, height, dpi, surface)
+    }
+
+    private fun createDashDisplay(
+        dm: android.hardware.display.DisplayManager, name: String, width: Int, height: Int, dpi: Int, surface: Surface,
+    ): VirtualDisplay {
+        // Installed before creation: the first onPaused/onResumed can arrive before we return.
+        val previous = displayCallback
+        val callback = DashDisplayCallback()
+        displayCallback = callback
+        return try {
+            dm.createVirtualDisplay(name, width, height, dpi, surface, FLAGS, callback, Handler(Looper.getMainLooper()))
+        } catch (t: Throwable) {
+            displayCallback = previous
+            throw t
+        }
     }
 
     private fun exec(vararg command: String): Int {
